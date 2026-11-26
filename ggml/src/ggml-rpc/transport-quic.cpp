@@ -379,8 +379,9 @@ struct engine_t : std::enable_shared_from_this<engine_t> {
         return true;
     }
     void run() {
+        constexpr int64_t MAX_WAIT_US = 50000;
         while (!stopping) {
-            int timeout = 50;
+            int64_t timeout_us;
             {
                 std::lock_guard<std::mutex> lock(mu);
                 for (auto & kv : channels) {
@@ -422,13 +423,20 @@ struct engine_t : std::enable_shared_from_this<engine_t> {
                     for (auto & kv : channels) write_stats(kv.second.get());
                     last_stats_us = now_us();
                 }
-                const int64_t wake_us = picoquic_get_next_wake_delay(quic, now_us(), 50000);
-                timeout = std::max(0, std::min(50, static_cast<int>((wake_us + 999) / 1000)));
-                if (timeout == 0 && !last_progress) timeout = 1;
+                const int64_t wake_us = picoquic_get_next_wake_delay(quic, now_us(), MAX_WAIT_US);
+                timeout_us = std::max<int64_t>(0, std::min(MAX_WAIT_US, wake_us));
+                if (timeout_us == 0 && !last_progress) timeout_us = 1000;
                 cv.notify_all();
             }
             pollfd fds[2] = {{fd, POLLIN, 0}, {wake_fd, POLLIN, 0}};
+#ifdef H3_NATIVE_QUIC
+            // Keep Picoquic's sub-millisecond pacing deadlines.
+            const timespec timeout = {0, static_cast<long>(timeout_us * 1000)};
+            const int rc = ppoll(fds, 2, &timeout, nullptr);
+#else
+            const int timeout = static_cast<int>((timeout_us + 999) / 1000);
             int rc = poll(fds, 2, timeout);
+#endif
             if (rc < 0 && errno != EINTR) {
                 GGML_LOG_ERROR("QUIC UDP poll failed: %s\n", strerror(errno));
                 stopping = true; cv.notify_all(); break;

@@ -4,6 +4,8 @@ This standalone C ABI reuses the fork's existing Picoquic `socket_t` engine.
 It builds no model, CUDA backend, or inference runner. Python can perform tile
 compression and framing with bounded bulk calls while packet receive, ACK,
 pacing, retransmission and connection callbacks run entirely in C++.
+The standalone carrier waits with `ppoll()` so the I/O loop can follow
+Picoquic pacing deadlines below one millisecond.
 Pass the H3 wire protocol ALPN to `h3q_configure`.
 This is an opt-in carrier, not a performance or inference qualification.
 
