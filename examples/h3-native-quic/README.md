@@ -97,15 +97,31 @@ its existing per-run challenge and message protocol above the encrypted stream.
 
 ## Bounds and counters
 
-The existing engine uses an 8 MiB TX ring, an 8 MiB RX ring, application-managed
-receive credit, initial 4 MiB QUIC flow credit, an 8 MiB congestion-window cap
-and at most four connections per listener. It requests 4 MiB socket-local send
-and receive buffers; the kernel may cap or double effective values. No sysctl,
-route, firewall, offload or machine-wide policy is changed.
+The standalone carrier starts with 4 MiB of stream credit. The receiver
+renews it after the application reads a quarter of the current window. When
+the application reads half a window within the measured RTT, the receiver
+doubles the window up to its configured ceiling. Each new stream offset is
+the number of bytes read by the application plus the current window. If the
+application stops reading, stream credit stops advancing.
 
-The 8 MiB call and ring limits are not whole-process memory limits. Caller
-payloads, codec workspaces, concurrent handles and QUIC state need separate
-owned-process admission and memory caps. Application framing must reject
+The ceiling defaults to 32 MiB per connection. Set
+`H3_QUIC_MAX_WINDOW_MIB` to an integer from 4 through 128 before opening
+handles to set the ceiling on that process. Both endpoints read their local
+setting. To target a known link, size the ceiling with room to replenish
+credit while a round trip of traffic is in flight. The receiver grows its
+8 MiB RX ring as needed before granting additional stream credit. The
+connection-wide Picoquic credit budget uses the same ceiling. The sender's
+congestion controller and pacer still determine the rate and cap in-flight
+packets at the larger of 8 MiB and the configured ceiling.
+
+The TX ring and individual C ABI calls have an 8 MiB limit. The listener
+admits at most four connections. Each socket requests 4 MiB of send and
+receive buffer space. The kernel may cap or double its effective size.
+The optional native statistics log records `receive_window_bytes` and
+`rx_ring_capacity_bytes` per connection. Caller payloads, codec workspaces,
+QUIC state and the temporary allocation during ring growth also contribute
+to process memory.
+Application framing must reject
 oversized headers, encoded tiles and decoded lengths before allocation. This
 ABI transports bytes and does not validate tensor metadata or decompress data.
 

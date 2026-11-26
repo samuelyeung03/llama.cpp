@@ -2,6 +2,7 @@
 // A socket_t is used synchronously by one RPC dispatcher. The server processes
 // accepted connections serially; only close() may run from another thread.
 #include "transport.h"
+#include "h3-receive-window.h"
 #include "ggml-impl.h"
 #include "picoquic.h"
 #include "picoquic_qlog.h"
@@ -35,6 +36,12 @@ namespace {
 constexpr size_t RING_BYTES = 8 * 1024 * 1024;
 constexpr uint64_t FLOW_BYTES = 4 * 1024 * 1024;
 constexpr uint64_t CWIN_BYTES = 8 * 1024 * 1024;
+#ifdef H3_NATIVE_QUIC
+constexpr bool H3_ADAPTIVE_FLOW = true;
+#else
+constexpr bool H3_ADAPTIVE_FLOW = false;
+#endif
+constexpr size_t MIB = 1024 * 1024;
 constexpr int SOCKET_BUFFER_REQUEST = 4 * 1024 * 1024;
 constexpr int IO_TIMEOUT_MS = 300000;
 constexpr uint64_t GRACEFUL_CLOSE_US = 10000000;
@@ -59,6 +66,20 @@ struct ring_t {
     std::vector<uint8_t> bytes = std::vector<uint8_t>(RING_BYTES);
     size_t head = 0;
     size_t used = 0;
+    // Preserve FIFO order when unread data wraps around the old allocation.
+    bool ensure_capacity(size_t size) {
+        if (size <= bytes.size()) return true;
+        try {
+            std::vector<uint8_t> larger(size);
+            const size_t saved = read(larger.data(), used);
+            bytes.swap(larger);
+            head = 0;
+            used = saved;
+            return true;
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+    }
     size_t write(const uint8_t * src, size_t size) {
         const size_t n = std::min(size, bytes.size() - used);
         const size_t tail = (head + used) % bytes.size();
@@ -80,6 +101,8 @@ struct ring_t {
 };
 
 struct channel_t {
+    explicit channel_t(size_t flow_ceiling) : receive_window(FLOW_BYTES, flow_ceiling) {}
+    h3_receive_window receive_window;
     picoquic_cnx_t * cnx = nullptr;
     unsigned id = 0;
     ring_t tx;
@@ -112,6 +135,7 @@ struct engine_t : std::enable_shared_from_this<engine_t> {
     std::condition_variable cv;
     std::thread io_thread;
     bool server = false;
+    size_t flow_ceiling = H3_ADAPTIVE_FLOW ? 32 * MIB : FLOW_BYTES;
     int timeout_ms = IO_TIMEOUT_MS;
     int idle_timeout_ms = 600000;
     std::string cc;
@@ -190,6 +214,17 @@ struct engine_t : std::enable_shared_from_this<engine_t> {
             if (length == 0 || length > 255) return false;
             alpn.assign(value, length);
         }
+        if (H3_ADAPTIVE_FLOW) {
+            if (const char * limit = std::getenv("H3_QUIC_MAX_WINDOW_MIB")) {
+                char * end = nullptr;
+                const long mib = std::strtol(limit, &end, 10);
+                if (*end || mib < 4 || mib > 128) {
+                    GGML_LOG_ERROR("H3_QUIC_MAX_WINDOW_MIB must be 4 through 128 MiB\n");
+                    return false;
+                }
+                flow_ceiling = static_cast<size_t>(mib) * MIB;
+            }
+        }
         quic = picoquic_create(4, cert, key, ca, alpn.c_str(), &engine_t::callback,
                               this, nullptr, nullptr, nullptr, now_us(), nullptr,
                               nullptr, nullptr, 0);
@@ -201,8 +236,8 @@ struct engine_t : std::enable_shared_from_this<engine_t> {
         auto * alg = picoquic_get_congestion_algorithm(cc.c_str());
         if (!alg) { GGML_LOG_ERROR("unknown picoquic CC: %s\n", cc.c_str()); return false; }
         picoquic_set_default_congestion_algorithm(quic, alg);
-        picoquic_set_cwin_max(quic, CWIN_BYTES);
-        picoquic_set_max_data_control(quic, FLOW_BYTES);
+        picoquic_set_cwin_max(quic, std::max<uint64_t>(CWIN_BYTES, flow_ceiling));
+        picoquic_set_max_data_control(quic, flow_ceiling);
         picoquic_tp_t tp = *picoquic_get_default_tp(quic);
         tp.initial_max_data = FLOW_BYTES;
         tp.initial_max_stream_data_bidi_local = FLOW_BYTES;
@@ -236,7 +271,7 @@ struct engine_t : std::enable_shared_from_this<engine_t> {
         auto it = e->channels.find(cnx);
         if (it == e->channels.end()) {
             if (!e->server || e->channels.size() >= 4) return -1;
-            auto ch = std::make_shared<channel_t>();
+            auto ch = std::make_shared<channel_t>(e->flow_ceiling);
             ch->cnx = cnx;
             ch->id = e->next_id++;
             it = e->channels.emplace(cnx, std::move(ch)).first;
@@ -244,6 +279,7 @@ struct engine_t : std::enable_shared_from_this<engine_t> {
         channel_t & ch = *it->second;
         if (event == picoquic_callback_ready) {
             ch.ready = true;
+            if (H3_ADAPTIVE_FLOW) ch.receive_window.update(0, now_us(), picoquic_get_rtt(cnx));
             picoquic_enable_keep_alive(cnx, static_cast<uint64_t>(std::min(60000, e->idle_timeout_ms / 4)) * 1000);
             if (e->server && !ch.accepted) { ch.accepted = true; e->pending.push_back(it->second); }
         } else if (event == picoquic_callback_stream_data || event == picoquic_callback_stream_fin) {
@@ -283,10 +319,23 @@ struct engine_t : std::enable_shared_from_this<engine_t> {
         for (auto & kv : channels) {
             if (kv.second->tx.used && !kv.second->fin_requested)
                 if (picoquic_mark_active_stream_v2(kv.first, 0, 1) != 0) kv.second->failed = true;
-            if (kv.second->flow_update && kv.second->flow_manual && !kv.second->closing) {
+            if (kv.second->flow_update && kv.second->flow_manual && !kv.second->closing && !kv.second->failed) {
                 kv.second->flow_update = false;
-                if (picoquic_open_flow_control(kv.first, 0, RING_BYTES - kv.second->rx.used) != 0)
-                    kv.second->failed = true;
+                auto & ch = *kv.second;
+                size_t target = RING_BYTES;
+                if (H3_ADAPTIVE_FLOW) {
+                    if (!ch.receive_window.update(ch.app_received, now_us(), picoquic_get_rtt(kv.first))) continue;
+                    target = ch.receive_window.window;
+                    if (!ch.rx.ensure_capacity(target)) {
+                        ch.failed = true;
+                        (void)picoquic_close(kv.first, PICOQUIC_TRANSPORT_INTERNAL_ERROR);
+                        continue;
+                    }
+                }
+                // Picoquic adds this amount to the offset delivered to the
+                // engine, which already includes unread bytes in the RX ring.
+                if (picoquic_open_flow_control(kv.first, 0, target - ch.rx.used) != 0)
+                    ch.failed = true;
             }
         }
         for (int i = 0; i < 128; ++i) {
@@ -424,6 +473,8 @@ struct engine_t : std::enable_shared_from_this<engine_t> {
                      << "\",\"peer\":\"" << peer_host << ":" << peer_port
                      << "\",\"app_sent\":" << ch->app_sent
                      << ",\"app_received\":" << ch->app_received
+                     << ",\"receive_window_bytes\":" << (H3_ADAPTIVE_FLOW ? ch->receive_window.window : FLOW_BYTES)
+                     << ",\"rx_ring_capacity_bytes\":" << ch->rx.bytes.size()
                      << ",\"udp_payload_sent_engine\":" << wire_sent
                      << ",\"udp_payload_received_engine\":" << wire_received
                      << ",\"udp_send_drops_engine\":" << udp_send_drops
@@ -560,7 +611,7 @@ socket_ptr socket_t::connect(const char * host, int port) {
     auto * cnx = picoquic_create_client_cnx(e->quic, reinterpret_cast<sockaddr *>(&addr), now_us(),
                                              0, sni, e->alpn.c_str(), &engine_t::callback, e.get());
     if (!cnx) return nullptr;
-    auto ch = std::make_shared<channel_t>(); ch->cnx = cnx;
+    auto ch = std::make_shared<channel_t>(e->flow_ceiling); ch->cnx = cnx;
     ch->id = e->next_id++;
     e->channels.emplace(cnx, ch);
     e->start();
