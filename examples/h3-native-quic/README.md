@@ -100,6 +100,17 @@ creation. When unset, existing RPC callers retain `hoshino-rpc/1`. This carrier
 does not add application authentication bytes; a Python H3 adapter can layer
 its existing per-run challenge and message protocol above the encrypted stream.
 
+## Picoquic BBRv3 initial bound
+
+Pass `-DH3_QUIC_FIX_BBR_INITIAL_BOUND=ON` when configuring the standalone
+carrier against Picoquic revision `1c9d32405f905753ae46c8dfd67e81fdc4c1ac6c`.
+BBRv3 zeroes its state on initialization. Its upper in-flight bound is
+initially unknown, and the algorithm represents that state with
+`UINT64_MAX`. The option sets `inflight_hi` to that sentinel immediately
+after the state reset. CMake checks the original and patched source hashes
+and compiles the patched `bbr.c` from the build directory. Select `bbr` on
+each sending endpoint that should use BBRv3.
+
 ## Bounds and counters
 
 The standalone carrier starts with 4 MiB of stream credit. The receiver
