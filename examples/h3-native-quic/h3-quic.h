@@ -39,6 +39,7 @@ typedef struct h3q_stats {
     char peer_ipv4[16];
 } h3q_stats;
 H3Q_API uint32_t h3q_abi_version(void);
+H3Q_API uint32_t h3q_supports_duplex(void);
 H3Q_API int h3q_configure(const char * cert, const char * key, const char * ca,
                          const char * sni, const char * cc, const char * alpn,
                          uint32_t timeout_ms);

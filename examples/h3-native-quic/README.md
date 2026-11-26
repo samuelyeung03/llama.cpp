@@ -4,7 +4,7 @@ This standalone C ABI reuses the fork's existing Picoquic `socket_t` engine.
 It builds no model, CUDA backend, or inference runner. Python can perform tile
 compression and framing with bounded bulk calls while packet receive, ACK,
 pacing, retransmission and connection callbacks run entirely in C++.
-The default H3 ALPN is `hoshino-h3-native/1`; callers pass it to `h3q_configure`.
+Pass the H3 wire protocol ALPN to `h3q_configure`.
 This is an opt-in carrier, not a performance or inference qualification.
 
 ## Build from pinned local dependencies
@@ -30,7 +30,7 @@ and any static OpenSSL build must be recorded separately for each platform.
 
 See `h3-quic.h` for the exact C declarations and naturally aligned stats struct.
 Opaque handles are unsigned 64-bit registry identities, not C++ pointers.
-Every function except the version query returns a `h3q_status`: zero succeeds.
+The version and capability queries return unsigned integers. Other calls return a `h3q_status` with zero for success.
 Native exceptions become `H3Q_INTERNAL`; exception text and credentials are not
 returned through the ABI.
 
@@ -47,8 +47,11 @@ returned through the ABI.
    writable buffer or reports failure. Each bulk call is at most 8 MiB. Both
    directions permit empty calls with a null buffer. The caller must keep
    buffers alive and stable until the call returns.
-4. One accept/send/receive/flush/drain operation is allowed per handle. A
-   concurrent application operation returns `H3Q_BUSY`. Stats and shutdown
+4. `hoshino-h3-native/2` allows one simultaneous send and receive on a
+   connection. Callers can check for this capability with `h3q_supports_duplex`,
+   which returns 1 when present. Flush and drain require exclusive access.
+   The `hoshino-h3-native/1` ALPN and listener handles allow one operation at
+   a time. A conflicting operation returns `H3Q_BUSY`. Stats and shutdown
    may run concurrently. Different handles can run concurrently.
 5. `h3q_flush` waits until the application TX ring drains into QUIC. It is not
    delivery confirmation. `h3q_drain_acked` additionally waits for the QUIC

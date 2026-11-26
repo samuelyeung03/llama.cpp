@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -27,13 +28,21 @@ extern "C" void ggml_log_internal(enum ggml_log_level, const char * format, ...)
 }
 
 namespace {
+constexpr char DUPLEX_ALPN[] = "hoshino-h3-native/2";
+
+enum class operation_kind { read, write, exclusive };
+
 struct entry_t {
     socket_ptr socket;
-    bool listener;
-    std::mutex operation;
+    const bool listener;
+    const bool duplex;
+    std::shared_mutex operation;
+    std::mutex read;
+    std::mutex write;
     std::atomic<bool> closing{false};
     unsigned active = 0;
-    entry_t(socket_ptr value, bool listening) : socket(std::move(value)), listener(listening) {}
+    entry_t(socket_ptr value, bool listening, bool duplex_io)
+        : socket(std::move(value)), listener(listening), duplex(duplex_io) {}
 };
 
 std::mutex registry_mutex;
@@ -113,8 +122,8 @@ bool ipv4(const char * value) {
 }
 
 int register_socket(socket_ptr socket, bool listener, h3q_handle * out) {
-    auto entry = std::make_shared<entry_t>(std::move(socket), listener);
     std::lock_guard<std::mutex> lock(registry_mutex);
+    auto entry = std::make_shared<entry_t>(std::move(socket), listener, !listener && configuration[5] == DUPLEX_ALPN);
     if (next_handle == 0 || next_handle == std::numeric_limits<h3q_handle>::max()) return H3Q_INTERNAL;
     const h3q_handle handle = next_handle++;
     registry.emplace(handle, std::move(entry));
@@ -122,20 +131,34 @@ int register_socket(socket_ptr socket, bool listener, h3q_handle * out) {
     return H3Q_OK;
 }
 
-template<class function_t> int operation(h3q_handle handle, bool listener, function_t function) {
+template<class function_t> int operation(h3q_handle handle, operation_kind kind, function_t function) {
     lease_t lease(handle);
     if (!lease.entry) return H3Q_BAD_HANDLE;
-    if (lease.entry->listener != listener) return H3Q_INVALID;
+    if (lease.entry->listener) return H3Q_INVALID;
     if (lease.entry->closing) return H3Q_CLOSED;
-    std::unique_lock<std::mutex> lock(lease.entry->operation, std::try_to_lock);
+    auto run = [&]() {
+        if (lease.entry->closing) return H3Q_CLOSED;
+        if (!function(lease.entry->socket)) return lease.entry->closing ? H3Q_CLOSED : H3Q_IO_ERROR;
+        return H3Q_OK;
+    };
+
+    if (lease.entry->duplex && kind != operation_kind::exclusive) {
+        std::shared_lock<std::shared_mutex> lock(lease.entry->operation, std::try_to_lock);
+        if (!lock.owns_lock()) return H3Q_BUSY;
+        auto & direction = kind == operation_kind::read ? lease.entry->read : lease.entry->write;
+        std::unique_lock<std::mutex> direction_lock(direction, std::try_to_lock);
+        if (!direction_lock.owns_lock()) return H3Q_BUSY;
+        return run();
+    }
+
+    std::unique_lock<std::shared_mutex> lock(lease.entry->operation, std::try_to_lock);
     if (!lock.owns_lock()) return H3Q_BUSY;
-    if (lease.entry->closing) return H3Q_CLOSED;
-    if (!function(lease.entry->socket)) return lease.entry->closing ? H3Q_CLOSED : H3Q_IO_ERROR;
-    return H3Q_OK;
+    return run();
 }
 } // namespace
 
 extern "C" H3Q_API uint32_t h3q_abi_version(void) { return H3Q_ABI_VERSION; }
+extern "C" H3Q_API uint32_t h3q_supports_duplex(void) { return 1; }
 
 extern "C" H3Q_API int h3q_configure(const char * cert, const char * key, const char * ca,
                                      const char * sni, const char * cc, const char * alpn,
@@ -196,7 +219,7 @@ extern "C" H3Q_API int h3q_accept(h3q_handle handle, h3q_handle * out) {
         if (!lease.entry) return H3Q_BAD_HANDLE;
         if (!lease.entry->listener) return H3Q_INVALID;
         if (lease.entry->closing) return H3Q_CLOSED;
-        std::unique_lock<std::mutex> lock(lease.entry->operation, std::try_to_lock);
+        std::unique_lock<std::shared_mutex> lock(lease.entry->operation, std::try_to_lock);
         if (!lock.owns_lock()) return H3Q_BUSY;
         auto socket = lease.entry->socket->accept();
         if (!socket) return lease.entry->closing ? H3Q_CLOSED : H3Q_IO_ERROR;
@@ -211,23 +234,23 @@ extern "C" H3Q_API int h3q_accept(h3q_handle handle, h3q_handle * out) {
 extern "C" H3Q_API int h3q_send_exact(h3q_handle handle, const void * data, uint64_t bytes) {
     return protect([&]() -> int {
         if ((!data && bytes) || bytes > H3Q_MAX_CALL_BYTES) return H3Q_INVALID;
-        return operation(handle, false, [&](const socket_ptr & socket) { return socket->send_data(data, static_cast<size_t>(bytes)); });
+        return operation(handle, operation_kind::write, [&](const socket_ptr & socket) { return socket->send_data(data, static_cast<size_t>(bytes)); });
     });
 }
 
 extern "C" H3Q_API int h3q_recv_exact(h3q_handle handle, void * data, uint64_t bytes) {
     return protect([&]() -> int {
         if ((!data && bytes) || bytes > H3Q_MAX_CALL_BYTES) return H3Q_INVALID;
-        return operation(handle, false, [&](const socket_ptr & socket) { return socket->recv_data(data, static_cast<size_t>(bytes)); });
+        return operation(handle, operation_kind::read, [&](const socket_ptr & socket) { return socket->recv_data(data, static_cast<size_t>(bytes)); });
     });
 }
 
 extern "C" H3Q_API int h3q_flush(h3q_handle handle) {
-    return protect([&]() { return operation(handle, false, [](const socket_ptr & socket) { return socket->flush(); }); });
+    return protect([&]() { return operation(handle, operation_kind::exclusive, [](const socket_ptr & socket) { return socket->flush(); }); });
 }
 
 extern "C" H3Q_API int h3q_drain_acked(h3q_handle handle) {
-    return protect([&]() { return operation(handle, false, [](const socket_ptr & socket) { return socket->drain_acked(); }); });
+    return protect([&]() { return operation(handle, operation_kind::exclusive, [](const socket_ptr & socket) { return socket->drain_acked(); }); });
 }
 
 extern "C" H3Q_API int h3q_shutdown(h3q_handle handle) {
